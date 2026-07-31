@@ -271,6 +271,25 @@ class Seq2Seq(nn.Module):
             self.decoder = decoder
         self.to(self.device)
 
+    def _bridge_encoder_hidden(self, hidden):
+        """Bridge the bidirectional encoder hidden state to the decoder.
+
+        The encoder is a bidirectional GRU, so its hidden state has shape
+        ``[encoder_num_layers * 2, batch, hidden_size]`` ordered as
+        ``[layer0_fwd, layer0_bwd, layer1_fwd, layer1_bwd, ...]``. Taking only
+        the first ``decoder.num_layers`` slices (as the old code did) keeps the
+        forward direction of the bottom layers and throws away the backward
+        direction -- a poor initialization that hurts both loss and generation.
+
+        Here we sum the forward and backward states of each encoder layer and
+        keep the top ``decoder.num_layers`` layers, giving the decoder a much
+        better starting state.
+        """
+        # [L*2, B, H] -> [L, 2, B, H]
+        hidden = hidden.reshape(self.encoder_num_layers, 2, -1, self.hidden_size)
+        hidden = hidden.sum(dim=1)  # [L, B, H] -- combine fwd + bwd
+        return hidden[-self.decoder.num_layers:]
+
     def forward(self, src, tgt, teacher_forcing_ratio=0.5):
         batch_size = src.size(1)
         max_len = tgt.size(0)
@@ -279,9 +298,8 @@ class Seq2Seq(nn.Module):
 
         encoder_output, hidden = self.encoder(src)
         mask = (src == self.tokenizer4src.pad_id).transpose(1, 0)
-        hidden = hidden[:self.decoder.num_layers]
+        hidden = self._bridge_encoder_hidden(hidden)
         output = Variable(tgt.data[0, :]).unsqueeze(0)  # sos token
-        outputs[0] = self.tokenizer4tgt.sos_id
         for t in range(1, max_len):
             output, hidden, attn_weights = self.decoder(
                 output, hidden, encoder_output, mask=mask)
@@ -326,7 +344,7 @@ class Seq2Seq(nn.Module):
         train_iter, val_iter = BucketIterator.splits(
             (train_dataset, val_dataset),
             batch_sizes=(batch_size, batch_size),
-            device=0,
+            device=(-1 if self.device == 'cpu' else self.device),
             sort_key=lambda x: len(x.source),
             sort_within_batch=False,
             repeat=False
@@ -347,7 +365,6 @@ class Seq2Seq(nn.Module):
         best_val_loss = None
         for e in range(1, epochs+1):
             self.train()
-            scheduler.step()
             total_loss = 0
             total_score = 0
             total_batch = len(train_iter)
@@ -395,6 +412,11 @@ class Seq2Seq(nn.Module):
                     val_score += score
                 val_loss = val_loss / len(val_iter)
                 val_score = val_score / len(val_iter)
+
+            # Step the LR scheduler once per epoch, *after* all optimizer
+            # steps for this epoch (calling it before training decayed the LR
+            # too early).
+            scheduler.step()
 
             print("[Epoch:%d/%s] val_loss:%5.3f | val_pp:%5.2fS | val_bleu: %5.2f"
                   % (e, epochs, val_loss, math.exp(val_loss), val_score))
@@ -446,15 +468,15 @@ class Seq2Seq(nn.Module):
             outputs = []
             self.eval()
             encoder_output, hidden = self.encoder(src)
-            hidden = hidden[:self.decoder.num_layers]
+            mask = (src == self.tokenizer4src.pad_id).transpose(1, 0)
+            hidden = self._bridge_encoder_hidden(hidden)
             output = Variable(torch.LongTensor([[sos_id]]))  # sos
             for t in range(1, max_len):
                 output, hidden, attn_weights = self.decoder(
-                    output, hidden, encoder_output)
-                output = output.long()
+                    output, hidden, encoder_output, mask=mask)
                 top1 = output.data.max(1)[1]
                 output = top1.unsqueeze(0)
-                if output[0] == eos_id:
+                if output[0, 0] == eos_id:
                     break
                 outputs.append(output)
             return outputs
@@ -467,13 +489,14 @@ class Seq2Seq(nn.Module):
             self.eval()
             src = src.repeat(1, beam_size)
             encoder_output, hidden = self.encoder(src)
-            hidden = hidden[:self.decoder.num_layers]
+            mask = (src == self.tokenizer4src.pad_id).transpose(1, 0)
+            hidden = self._bridge_encoder_hidden(hidden)
             output = Variable(torch.LongTensor([[sos_id] * beam_size]))  # sos
             outputs = Variable(torch.LongTensor([[sos_id] * beam_size]))
             scores = torch.zeros(1, 1)
             for t in range(1, max_len):
                 output, hidden, attn_weights = self.decoder(
-                    output, hidden, encoder_output)
+                    output, hidden, encoder_output, mask=mask)
                 if t == 1:
                     output = output[0].unsqueeze(0)
 
@@ -485,17 +508,25 @@ class Seq2Seq(nn.Module):
                 new_scores = scores.view(-1, 1) + output  # accumulative scores
                 new_scores = new_scores.view(-1)  # flatten
                 topk_scores, topk_indices = new_scores.data.topk(beam_size)
-                rows = (topk_indices // output.shape[-1])  # row indices
+                rows = (topk_indices // output.shape[-1])  # parent beam indices
                 columns = (topk_indices % output.shape[-1])  # column indices
 
                 scores = topk_scores  # update scores
+                # Reorder the decoder hidden state to match the newly selected
+                # beams -- each surviving candidate comes from beam `rows[i]`,
+                # so the hidden state that produced it must follow the same
+                # order. Without this the decoder runs with mismatched state
+                # from the second step on, producing incoherent text.
+                hidden = hidden.index_select(1, rows)
                 output = columns.unsqueeze(0).long()  # update decoder input
 
-                best_index = scores.argmax(dim=0)
                 outputs = torch.cat([outputs[:, rows], output], dim=0)  # record sequence
+            # By default return the highest-scoring beam for coherent output;
+            # sample_bias >= 0 samples from the top-(sample_bias+1) beams.
             if sample_bias < 0:
-                sample_bias = beam_size + sample_bias
-            index = random.randint(0, min(beam_size - 1, sample_bias))
+                index = scores.argmax(dim=0)
+            else:
+                index = random.randint(0, min(beam_size - 1, sample_bias))
             return outputs[1:, index]
 
     def get_config_dict(self):
