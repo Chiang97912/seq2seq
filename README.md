@@ -1,3 +1,5 @@
+
+
 # seq2seq
 Industrial-grade implementation of seq2seq algorithm based on Pytorch, integrated beam search algorithm.
 
@@ -61,7 +63,7 @@ model.fit(sources, targets, epochs=20, batch_size=64)
 from seq2seq.model import Seq2Seq
 
 model = Seq2Seq('seq2seq-model')
-outputs = model.generate('...', beam_size=3, method='greedy')
+outputs = model.generate('...', beam_size=3, method='beam')
 print(outputs)
 ```
 
@@ -85,4 +87,3 @@ print(outputs)
 * [@spro/practical-pytorch](https://github.com/spro/practical-pytorch)
 * [@AuCson/PyTorch-Batch-Attention-Seq2seq](https://github.com/AuCson/PyTorch-Batch-Attention-Seq2seq)
 * [@keon/seq2seq](https://github.com/keon/seq2seq)
-
